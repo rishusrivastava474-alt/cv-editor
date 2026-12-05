@@ -225,8 +225,8 @@ async def highlight_cv(file: UploadFile = File(...), boxes: str = Form("[]"), co
         return _err(400, "BAD_BOXES", "The highlight areas could not be read.")
     try:
         content, count = await run_in_threadpool(highlight.apply_highlights, data, parsed, color)
-    except Exception:
+    except Exception as exc:
         logger.exception("Highlight failed")
-        return _err(500, "SERVER_ERROR", "Could not apply the highlight. Please try again.")
+        return _err(500, "SERVER_ERROR", f"Could not apply the highlight ({type(exc).__name__}: {str(exc)[:120]}).")
     return Response(content=content, media_type="application/pdf",
                     headers={"X-Highlighted": str(count), "Cache-Control": "no-store"})
