@@ -13,10 +13,13 @@ depend on the page size or the zoom of the preview.
 from __future__ import annotations
 
 import base64
+import logging
 import re
 import statistics
 
 import fitz
+
+logger = logging.getLogger("cv-privacy")
 
 COLORS = {
     "yellow": (1.0, 0.90, 0.20),
@@ -171,6 +174,28 @@ def _clean_boxes(boxes, page_count: int) -> list[tuple[int, tuple[float, float, 
     return out[:300]
 
 
+def _mark(page, rects: list, rgb) -> str:
+    """Paint `rects` on `page`. Tries a real highlight annotation first, then plain translucent rectangles."""
+    try:
+        annot = page.add_highlight_annot(quads=[getattr(fitz.Rect(r), "quad", fitz.Rect(r)) for r in rects])
+        try:
+            annot.set_colors(stroke=rgb)
+            annot.set_opacity(0.55)
+        except Exception:
+            pass
+        annot.update()
+        return "annotation"
+    except Exception as exc:                            # older/newer PyMuPDF differences must never block the user
+        logger.warning("highlight annotation failed (%s: %s) - using plain bands", type(exc).__name__, exc)
+    for r in rects:
+        try:
+            page.draw_rect(fitz.Rect(r), color=None, fill=rgb, fill_opacity=0.38, overlay=True)
+        except TypeError:                               # very old PyMuPDF without fill_opacity
+            page.draw_rect(fitz.Rect(r), color=None, fill=(min(1, rgb[0] + .1), min(1, rgb[1] + .1), min(1, rgb[2] + .1)),
+                           overlay=True)
+    return "band"
+
+
 def apply_highlights(pdf_bytes: bytes, boxes, color: str = "yellow") -> tuple[bytes, int]:
     """Return (new_pdf, number_of_areas_highlighted)."""
     rgb = COLORS.get((color or "").lower(), COLORS["yellow"])
@@ -182,24 +207,23 @@ def apply_highlights(pdf_bytes: bytes, boxes, color: str = "yellow") -> tuple[by
             W, H = page.rect.width, page.rect.height
             area = fitz.Rect(x0 * W, y0 * H, x1 * W, y1 * H)
             lines: dict[tuple, list] = {}
-            for w in page.get_text("words"):
-                cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
-                if area.x0 <= cx <= area.x1 and area.y0 <= cy <= area.y1 and w[4].strip():
-                    lines.setdefault((w[5], w[6]), []).append(w)
+            try:
+                for w in page.get_text("words"):
+                    cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+                    if area.x0 <= cx <= area.x1 and area.y0 <= cy <= area.y1 and str(w[4]).strip():
+                        lines.setdefault((w[5], w[6]), []).append(w)
+            except Exception:
+                lines = {}
             if lines:
-                quads = []
-                for ws in lines.values():
-                    r = fitz.Rect(min(w[0] for w in ws), min(w[1] for w in ws) - 1,
-                                  max(w[2] for w in ws), max(w[3] for w in ws) + 1)
-                    quads.append(r)
-                annot = doc[pno].add_highlight_annot(quads=quads)
-                annot.set_colors(stroke=rgb)
-                annot.set_opacity(0.55)
-                annot.update()
-            else:                                       # scanned page / picture: tinted band
-                page.draw_rect(area, color=None, fill=rgb, fill_opacity=0.38, overlay=True)
+                rects = [fitz.Rect(min(w[0] for w in ws), min(w[1] for w in ws) - 1,
+                                   max(w[2] for w in ws), max(w[3] for w in ws) + 1) for ws in lines.values()]
+            else:                                       # scanned page / picture: tinted band over the area
+                rects = [area]
+            _mark(page, rects, rgb)
             done += 1
-        out = doc.tobytes(garbage=3, deflate=True)
-        return out, done
+        try:
+            return doc.tobytes(garbage=3, deflate=True), done
+        except Exception:
+            return doc.tobytes(), done
     finally:
         doc.close()
