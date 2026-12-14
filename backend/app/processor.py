@@ -443,7 +443,7 @@ class _MergedTextPage:
 _MEM = photo.memory_limit_mb()
 OCR_MAX_DPI = int(os.getenv("OCR_MAX_DPI", "200" if (_MEM is not None and _MEM < 1000) else "250"))       # 300 reads tiny print better but needs more RAM
 OCR_SLOW_PAGE_S = float(os.getenv("OCR_SLOW_PAGE_S", "18"))      # a page slower than this => lower dpi for the others
-_OCR_STATE = {"slow": False, "rescue": True}
+_OCR_STATE = {"slow": False, "rescue": True, "pic_used": 0.0}
 SOFT_DEADLINE_S = float(os.getenv("JOB_SOFT_DEADLINE_S", "110"))  # no *extra* passes once a job is older than this
 OCR_EXTRA_PASSES = int(os.getenv("OCR_EXTRA_PASSES", "0"))     # 1 = read scans twice (needs >= 1 GB RAM)
 
@@ -459,7 +459,7 @@ class _WordsPage:
         return list(self._w)
 
 
-def tsv_to_words(tsv: str, x0: float, y0: float, scale: float, min_conf: float = 30.0) -> list:
+def tsv_to_words(tsv: str, x0: float, y0: float, scale: float, min_conf: float = 30.0, block_base: int = 900) -> list:
     """Tesseract TSV output -> PyMuPDF-style word tuples in page coordinates (scale = pixels per point)."""
     words = []
     for row in tsv.splitlines()[1:]:
@@ -476,7 +476,7 @@ def tsv_to_words(tsv: str, x0: float, y0: float, scale: float, min_conf: float =
         if not text or conf < min_conf or w <= 0 or h <= 0:
             continue
         words.append((x0 + left / scale, y0 + top / scale, x0 + (left + w) / scale, y0 + (top + h) / scale,
-                      text, 900 + blk * 10 + par, ln, wd))
+                      text, block_base + blk * 10 + par, ln, wd))
     return words
 
 
@@ -514,6 +514,137 @@ def _header_has_name(page, tp) -> bool:
         if looks_like_name(t) or looks_like_single_name(t):
             return True
     return False
+
+
+
+class _LayerWords:
+    """The words of a page's real text layer, in the same shape as an OCR textpage."""
+
+    def __init__(self, page):
+        self._w = list(page.get_text("words"))
+
+    def extractWORDS(self):
+        return list(self._w)
+
+
+IMG_OCR_MAX_IMAGES = int(os.getenv("IMG_OCR_MAX_IMAGES", "16"))
+IMG_OCR_BUDGET_S = float(os.getenv("IMG_OCR_BUDGET_S", "40"))
+IMG_OCR_TOTAL_S = float(os.getenv("IMG_OCR_TOTAL_S", "70"))     # for one whole CV (all pages and checks)
+
+
+def flatten_annotations(doc: fitz.Document) -> int:
+    """Turn annotations (FreeText text boxes added by PDF editors, stamps, form fields) into ordinary page content.
+
+    Such text lives outside the page's text layer, so detection could not see it and redaction could not erase it -
+    a candidate's name or registration number typed into a text box stayed visible (and stayed readable in the
+    annotation's own /Contents). After flattening it is normal text like everything else. Returns how many
+    annotations were flattened."""
+    count = 0
+    try:
+        for page in doc:
+            count += sum(1 for a in (page.annots() or []) if a.type[0] != fitz.PDF_ANNOT_LINK)
+    except Exception:
+        count = 0
+    try:
+        has_widgets = any(True for page in doc for _ in (page.widgets() or []))
+    except Exception:
+        has_widgets = False
+    if not count and not has_widgets:
+        return 0
+    try:
+        doc.bake(annots=True, widgets=True)             # PyMuPDF >= 1.22
+        logger.info("flattened %s annotation(s)%s", count, " and form fields" if has_widgets else "")
+        return count
+    except Exception as exc:
+        logger.warning("bake() failed (%s) - flattening annotations one by one", exc)
+    done = 0
+    for page in doc:
+        for a in list(page.annots() or []):
+            try:
+                if a.type[0] == fitz.PDF_ANNOT_LINK:
+                    continue
+                rect = fitz.Rect(a.rect)
+                pix = a.get_pixmap(dpi=250, alpha=True)
+                page.delete_annot(a)
+                page.insert_image(rect, pixmap=pix, overlay=True)   # becomes picture text -> read by picture-text OCR
+                done += 1
+            except Exception as exc:
+                logger.warning("could not flatten annotation on page %s: %s", page.number + 1, exc)
+                try:
+                    page.delete_annot(a)                         # never leave the original text behind
+                except Exception:
+                    pass
+    return done
+
+
+def image_text_candidates(page) -> list:
+    """Small, wide pictures that can be 'text as image' (Naukri / Canva style CVs draw the name, headings and table
+    cells as little pictures, so the text layer is empty there). Photos (large, squarish) are skipped."""
+    out = []
+    try:
+        infos = page.get_image_info()
+    except Exception:
+        return out
+    area_page = max(page.rect.get_area(), 1.0)
+    for im in infos:
+        try:
+            r = fitz.Rect(im["bbox"]) & page.rect
+        except Exception:
+            continue
+        if r.is_empty or r.get_area() < 100 or r.get_area() > 0.30 * area_page or r.width < 14 or r.height < 5:
+            continue
+        if r.width > 50 and r.height > 50 and 0.7 < r.width / r.height < 1.45:
+            continue                                     # photo / logo
+        if any(abs(r.x0 - o.x0) < 1 and abs(r.y0 - o.y0) < 1 and abs(r.x1 - o.x1) < 1 and abs(r.y1 - o.y1) < 1 for o in out):
+            continue
+        out.append(r)
+    out.sort(key=lambda r: (round(r.y0), r.x0))
+    return out[:IMG_OCR_MAX_IMAGES]
+
+
+def image_text_words(page) -> list:
+    """OCR only the small pictures of a page that has a text layer, so text that exists only as a picture (name,
+    registration number, qualification cells) becomes visible to detection and redaction."""
+    import subprocess
+    import tempfile
+
+    cands = image_text_candidates(page)
+    if not cands or not tesseract_available():
+        return []
+    started = time.monotonic()
+    words: list = []
+    allowed = min(IMG_OCR_BUDGET_S, IMG_OCR_TOTAL_S - _OCR_STATE["pic_used"])
+    if allowed <= 3:
+        return []
+    with tempfile.TemporaryDirectory() as td:
+        for k, r in enumerate(cands):
+            if time.monotonic() - started > allowed:
+                logger.warning("picture-text OCR stopped after %.0fs on page %s", IMG_OCR_BUDGET_S, page.number + 1)
+                break
+            try:
+                clip = fitz.Rect(r.x0 - 4, r.y0 - 4, r.x1 + 4, r.y1 + 4) & page.rect
+                pix = page.get_pixmap(clip=clip, dpi=300, colorspace=fitz.csGRAY)
+                try:
+                    if pix.is_unicolor:
+                        continue                         # blank picture (a line, a box, a shadow)
+                except Exception:
+                    pass
+                scale = pix.width / max(clip.width, 1.0)
+                png = os.path.join(td, f"c{k}.png")
+                pix.save(png)
+                del pix
+                psm = "7" if clip.height < 26 else "6"
+                res = subprocess.run(["tesseract", png, "stdout", "--psm", psm, "-l", "eng", "tsv"],
+                                     capture_output=True, text=True, timeout=45)
+                for w in tsv_to_words(res.stdout, clip.x0, clip.y0, scale, min_conf=45.0, block_base=3000 + k * 20):
+                    if re.search(r"[A-Za-z0-9]", w[4]):
+                        words.append(w)
+            except Exception as exc:                     # one unreadable picture must not stop the CV
+                logger.warning("picture-text OCR failed on page %s: %s", page.number + 1, exc)
+    _OCR_STATE["pic_used"] += time.monotonic() - started
+    logger.info("picture-text OCR page %s: %s picture(s) -> %s word(s) in %.1fs",
+                page.number + 1, len(cands), len(words), time.monotonic() - started)
+    return words
 
 
 def get_ocr_textpage(page: fitz.Page):
@@ -565,6 +696,14 @@ def get_ocr_textpage(page: fitz.Page):
                 tp = _MergedTextPage([tp] + extra)
             except Exception:
                 logger.exception("merging OCR passes failed")
+    else:
+        try:
+            pic = image_text_words(page)
+            if pic:
+                tp = _MergedTextPage([_LayerWords(page), _WordsPage(pic)])
+        except Exception:
+            logger.exception("picture-text OCR failed - continuing with the text layer only")
+            tp = None
     store[page.number] = tp
     return tp
 
@@ -2053,8 +2192,12 @@ def redact_sensitive_content(
             if REG_LABEL_RE.match(line["text"]):
                 rects.append(("registration", label_chain_rect(page, line)))
                 # Table layout "Medical Council Registration | MP 29443": value sits in its own cell/line.
-                for same in _same_row_values(lines, line["rect"]):
-                    rects.append(("registration", padded_rect(page, same[1], 3, 2)))
+                # Only when the value is not already inside the label cell ("Registration No 141931"), and only
+                # cells that look like a registration value - never the neighbouring "University" / "Year" cells.
+                if not re.search(r"\d{3,}", line["text"]):
+                    for same in _same_row_values(lines, line["rect"]):
+                        if _REG_CONTINUATION_RE.search(same[0]) or re.search(r"[A-Za-z]{0,4}[\s./-]*\d{3,}", same[0]):
+                            rects.append(("registration", padded_rect(page, same[1], 3, 2)))
                 # "Registration:" heading followed by "• Delhi Medical Council (DMC)- 85778" lines.
                 base_y = line["rect"].y1
                 for j, nxt in next_nonempty_lines(lines, idx, max_lines=3):
@@ -2462,6 +2605,7 @@ def process_pdf(
     _started = time.monotonic()
     _OCR_STATE["slow"] = False
     _OCR_STATE["rescue"] = True
+    _OCR_STATE["pic_used"] = 0.0
     wm = resolve_watermark(watermark)
     if not data[:1024].lstrip().startswith(b"%PDF"):
         raise DetectionError("NOT_A_PDF", "The uploaded file is not a valid PDF.")
@@ -2475,6 +2619,10 @@ def process_pdf(
         raise DetectionError("EMPTY_PDF", "The uploaded PDF has no pages.")
     if doc.page_count > MAX_PAGES:
         raise DetectionError("TOO_MANY_PAGES", f"This PDF has {doc.page_count} pages; the limit is {MAX_PAGES}.")
+    try:
+        flatten_annotations(doc)
+    except Exception:
+        logger.exception("annotation flattening failed - continuing")
 
     try:
         name_guess, name_page, name_rect = ("", None, None)
