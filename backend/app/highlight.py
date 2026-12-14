@@ -200,17 +200,41 @@ def _mark(page, rects: list, rgb, words: bool = True) -> str:
     return "band"
 
 
-def _cover(page, area) -> None:
-    """White strip. The words / picture pixels under it are really removed (redaction), not just painted over,
-    so a hidden word cannot be copied out of the PDF or reappear in the Word export. A white rectangle is also
-    drawn on top, so the strip is solid white even if the redaction step is not supported."""
+def _words_in(page, area) -> list:
+    """Real text words whose centre lies inside `area` (same rule the highlight uses)."""
+    out = []
     try:
-        page.add_redact_annot(area, fill=(1, 1, 1))
+        for w in page.get_text("words"):
+            cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+            if area.x0 <= cx <= area.x1 and area.y0 <= cy <= area.y1 and str(w[4]).strip():
+                out.append(w)
+    except Exception:
+        return []
+    return out
+
+
+def _cover(page, area) -> None:
+    """White strip, WORD BY WORD. Only the words whose centre is under the strip are erased (each word's own
+    rectangle), so a neighbouring qualification / heading that merely touches the box stays. If the area has no
+    real words (scanned page, picture) the whole box is erased instead.
+    The text and picture pixels are really removed (redaction), and white is also drawn on top."""
+    words = _words_in(page, area)
+    if words:
+        targets = []
+        for w in words:
+            h = w[3] - w[1]
+            targets.append(fitz.Rect(w[0] - 0.5, w[1] + 0.12 * h, w[2] + 0.5, w[3] - 0.12 * h))
+    else:
+        targets = [area]
+    try:
+        for t in targets:
+            page.add_redact_annot(t, fill=(1, 1, 1))
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                               text=fitz.PDF_REDACT_TEXT_REMOVE)
     except Exception as exc:
         logger.warning("white strip: redaction failed (%s: %s) - painting over only", type(exc).__name__, exc)
-    page.draw_rect(area, color=None, fill=(1, 1, 1), width=0, overlay=True)
+    for t in targets:
+        page.draw_rect(t, color=None, fill=(1, 1, 1), width=0, overlay=True)
 
 
 def _area(page, box) -> "fitz.Rect":
