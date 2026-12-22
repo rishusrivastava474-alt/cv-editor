@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import zipfile
 
-import pymupdf
+import fitz
 
 from .processor import WATERMARK, DetectionError, page_needs_ocr
 
