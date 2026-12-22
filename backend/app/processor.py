@@ -342,7 +342,7 @@ def generate_cv_code(original_name: str, original_mobile: str) -> str:
     if not initials:
         raise ValueError("Unable to generate CV Code because candidate name initials could not be determined.")
     code = f"{title + ' ' if title else ''}{initials} {mobile[-4:]}"
-    if re.match(r"^CV\d", code, re.I) or "UNKNOWN" in code.upper() or code.endswith(" 0000"):
+    if re.match(r"^CV\d", code, re.I) or "UNKNOWN" in code.upper():
         raise ValueError("CV Code generation failed; refusing to create a placeholder code.")
     return code
 
