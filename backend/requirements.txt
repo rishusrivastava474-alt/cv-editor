@@ -2,7 +2,7 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
 PyMuPDF>=1.24.3
-mediapipe==0.10.14
+mediapipe==0.10.15
 numpy<2
 Pillow>=10.0
 python-docx>=1.1
